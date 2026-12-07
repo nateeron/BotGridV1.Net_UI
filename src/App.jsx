@@ -425,6 +425,14 @@ function App() {
     direction: 'desc',
   })
   const [buyPauseStatus, setBuyPauseStatus] = useState({ isPaused: false, isLocked: false, loading: false, message: '' })
+  const [stopBuyBelow, setStopBuyBelow] = useState({
+    price: null,
+    enabled: false,
+    loading: false,
+    message: '',
+  })
+  const [isStopBuyBelowModalOpen, setIsStopBuyBelowModalOpen] = useState(false)
+  const [stopBuyBelowInput, setStopBuyBelowInput] = useState('')
   const [tradingModeStatus, setTradingModeStatus] = useState({ loading: false, mode: null, message: '', error: null })
   const [mlData, setMlData] = useState({ ml: null, totalBalance: null, totalDebt: null, loading: false, error: null })
   const [settings, setSettings] = useState([])
@@ -497,6 +505,7 @@ function App() {
     series: null,
     markersData: [], // Store markers data for re-application
     nextEntryPriceLine: null, // Store NextEntry price line reference for real-time updates
+    stopBuyBelowPriceLine: null, // BuyFloor / stop-buy-below solid red line
   })
   const ordersRef = useRef([])
   const priceChartIntervalInitializedRef = useRef(false)
@@ -827,6 +836,7 @@ function App() {
         fetchReportOrders(), // Fetch orders for Report
         fetchBotStatus('botStatusAfterLogin'),
         fetchBuyPauseStatus(),
+        fetchStopBuyBelowPrice(),
         fetchTradingMode(),
         fetchOrderReport(),
         fetchUnreadCount(),
@@ -1159,6 +1169,16 @@ function App() {
             loading: false,
             message: data?.message ?? data?.Message ?? '',
           }))
+          const floor = data?.stopBuyBelowPrice ?? data?.StopBuyBelowPrice
+          if (floor !== undefined) {
+            const n = floor == null || floor === '' ? null : Number(floor)
+            setStopBuyBelow((prev) => ({
+              ...prev,
+              price: Number.isFinite(n) ? n : null,
+              enabled: Number.isFinite(n) && n > 0,
+              message: data?.message ?? prev.message,
+            }))
+          }
         },
         onError: (err) => {
           setBuyPauseStatus(prev => ({ ...prev, loading: false }))
@@ -1169,6 +1189,81 @@ function App() {
     } catch (err) {
       setBuyPauseStatus(prev => ({ ...prev, loading: false }))
     }
+  }
+
+  const fetchStopBuyBelowPrice = async () => {
+    setStopBuyBelow((prev) => ({ ...prev, loading: true }))
+    try {
+      await runRequest('stopBuyBelowGet', 'BotWorker/GetStopBuyBelowPrice', {
+        method: 'POST',
+        payload: {},
+        onSuccess: (payload) => {
+          const data = payload?.data ?? payload
+          const floor = data?.stopBuyBelowPrice ?? data?.StopBuyBelowPrice
+          const n = floor == null || floor === '' ? null : Number(floor)
+          setStopBuyBelow({
+            price: Number.isFinite(n) ? n : null,
+            enabled: !!(data?.enabled ?? data?.Enabled ?? (Number.isFinite(n) && n > 0)),
+            loading: false,
+            message: data?.message ?? data?.Message ?? '',
+          })
+        },
+        onError: () => {
+          setStopBuyBelow((prev) => ({ ...prev, loading: false }))
+        },
+      })
+    } catch {
+      setStopBuyBelow((prev) => ({ ...prev, loading: false }))
+    }
+  }
+
+  const saveStopBuyBelowPrice = async (rawPrice) => {
+    setStopBuyBelow((prev) => ({ ...prev, loading: true }))
+    const trimmed = rawPrice == null ? '' : String(rawPrice).trim()
+    const price =
+      trimmed === '' || trimmed.toLowerCase() === 'null'
+        ? null
+        : Number(trimmed)
+    if (price != null && (!Number.isFinite(price) || price < 0)) {
+      setStopBuyBelow((prev) => ({
+        ...prev,
+        loading: false,
+        message: 'ราคาไม่ถูกต้อง',
+      }))
+      return
+    }
+    try {
+      await runRequest('stopBuyBelowSet', 'BotWorker/SetStopBuyBelowPrice', {
+        method: 'POST',
+        payload: { price },
+        onSuccess: (payload) => {
+          const data = payload?.data ?? payload
+          const floor = data?.stopBuyBelowPrice ?? data?.StopBuyBelowPrice
+          const n = floor == null || floor === '' ? null : Number(floor)
+          setStopBuyBelow({
+            price: Number.isFinite(n) ? n : null,
+            enabled: !!(data?.enabled ?? data?.Enabled ?? (Number.isFinite(n) && n > 0)),
+            loading: false,
+            message: data?.message ?? data?.Message ?? '',
+          })
+          setIsStopBuyBelowModalOpen(false)
+        },
+        onError: () => {
+          setStopBuyBelow((prev) => ({ ...prev, loading: false }))
+        },
+      })
+    } catch {
+      setStopBuyBelow((prev) => ({ ...prev, loading: false }))
+    }
+  }
+
+  const openStopBuyBelowModal = () => {
+    setStopBuyBelowInput(
+      stopBuyBelow.price != null && Number.isFinite(Number(stopBuyBelow.price))
+        ? String(stopBuyBelow.price)
+        : ''
+    )
+    setIsStopBuyBelowModalOpen(true)
   }
 
   const setBuyPauseState = async (pause) => {
@@ -1708,6 +1803,7 @@ function App() {
   useEffect(() => {
     if (activeTab === 'orders') {
       fetchBuyPauseStatus()
+      fetchStopBuyBelowPrice()
     }
   }, [activeTab])
 
@@ -3077,7 +3173,58 @@ function App() {
       }
     }
     engine.nextEntryPriceLine = null
+
+    // Clear BuyFloor / stop-buy-below line
+    if (candleSeries && engine.stopBuyBelowPriceLine) {
+      try {
+        candleSeries.removePriceLine(engine.stopBuyBelowPriceLine)
+      } catch {
+        // ignore
+      }
+    }
+    engine.stopBuyBelowPriceLine = null
   }, [])
+
+  const updateStopBuyBelowPriceLine = useCallback(() => {
+    const engine = priceChartEngineRef.current
+    const candleSeries = priceSeriesRef.current
+    if (!candleSeries) return
+
+    // Remove existing line first
+    if (engine.stopBuyBelowPriceLine) {
+      try {
+        candleSeries.removePriceLine(engine.stopBuyBelowPriceLine)
+      } catch {
+        // ignore
+      }
+      engine.stopBuyBelowPriceLine = null
+    }
+
+    const price = Number(stopBuyBelow?.price)
+    const enabled = !!(stopBuyBelow?.enabled && Number.isFinite(price) && price > 0)
+    if (!enabled) return
+
+    try {
+      const precision = getPriceScalePrecision(resolvedChartSymbol)
+      const priceLine = candleSeries.createPriceLine({
+        price,
+        color: '#ff3333',
+        lineWidth: 2,
+        lineStyle: 0, // solid
+        axisLabelVisible: true,
+        title: `BuyFloor ${price.toFixed(precision)}`,
+      })
+      engine.stopBuyBelowPriceLine = priceLine
+    } catch {
+      // ignore
+    }
+  }, [stopBuyBelow, resolvedChartSymbol, getPriceScalePrecision])
+
+  // Draw / clear solid red BuyFloor line on Price Chart when value changes
+  useEffect(() => {
+    if (viewMode !== 'priceChart' || activeTab !== 'orders') return
+    updateStopBuyBelowPriceLine()
+  }, [stopBuyBelow, viewMode, activeTab, updateStopBuyBelowPriceLine, resolvedChartSymbol])
 
   const applyTradeDecorations = useCallback((orders) => {
     const engine = priceChartEngineRef.current
@@ -3680,7 +3827,10 @@ function App() {
     if (markers.length > 0) {
       candleSeries.setMarkers(markers)
     }
-  }, [tradeLineSettings, calculateNextEntry, nextBuyPrice, waitSellOrders])
+
+    // Keep BuyFloor red line on top of trade decorations
+    updateStopBuyBelowPriceLine()
+  }, [tradeLineSettings, calculateNextEntry, nextBuyPrice, waitSellOrders, updateStopBuyBelowPriceLine])
 
   const plotHorizontalLines = useCallback((linesData) => {
     const engine = priceChartEngineRef.current
@@ -7468,6 +7618,44 @@ function App() {
               </button>
             </div>
 
+            {/* Stop-buy-below price zone */}
+            <div className="top-bar-control-item">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.875rem', opacity: 0.7 }}>BuyFloor:</span>
+                <span
+                  style={{
+                    width: '10px',
+                    height: '10px',
+                    borderRadius: '50%',
+                    backgroundColor: stopBuyBelow.enabled ? '#ff9944' : '#666',
+                    display: 'inline-block',
+                    boxShadow: stopBuyBelow.enabled ? '0 0 6px rgba(255, 153, 68, 0.6)' : 'none',
+                  }}
+                  title={
+                    stopBuyBelow.enabled
+                      ? `ไม่เปิด Buy ถ้าราคา < ${stopBuyBelow.price}`
+                      : 'ยังไม่กำหนดเขตหยุดซื้อ'
+                  }
+                />
+                <span style={{ fontSize: '0.875rem', opacity: 0.9, color: stopBuyBelow.enabled ? '#ff9944' : undefined }}>
+                  {stopBuyBelow.loading
+                    ? '...'
+                    : stopBuyBelow.enabled && stopBuyBelow.price != null
+                      ? Number(stopBuyBelow.price).toFixed(4)
+                      : 'Off'}
+                </span>
+              </div>
+              <button
+                className={stopBuyBelow.enabled ? 'primary small' : 'secondary small'}
+                onClick={openStopBuyBelowModal}
+                disabled={stopBuyBelow.loading}
+                style={{ fontSize: '0.75rem', padding: '4px 8px', minWidth: '44px' }}
+                title="Set เขตหยุดซื้อ: ถ้าราคาต่ำกว่าที่กำหนด จะไม่เปิด Buy"
+              >
+                Set
+              </button>
+            </div>
+
             {/* Trading Mode Status and Switch */}
             <div className="top-bar-control-item">
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -8631,6 +8819,74 @@ function App() {
           )
         })}
       </nav>
+
+      {/* Stop-buy-below price zone modal */}
+      {isStopBuyBelowModalOpen && (
+        <div className="modal-backdrop" onClick={() => setIsStopBuyBelowModalOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '420px' }}>
+            <header>
+              <h3>Set เขตหยุดซื้อ (Buy Floor)</h3>
+            </header>
+            <div style={{ padding: '12px 0 20px' }}>
+              <p style={{ margin: '0 0 12px 0', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
+                ถ้าราคาตลาด <strong>น้อยกว่า</strong> ราคาที่กำหนด ระบบจะไม่เปิด Buy
+              </p>
+              <label style={{ display: 'block', fontSize: '0.85rem', opacity: 0.8, marginBottom: 6 }}>
+                ราคาขั้นต่ำที่อนุญาตให้ Buy
+              </label>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={stopBuyBelowInput}
+                onChange={(e) => setStopBuyBelowInput(e.target.value)}
+                placeholder="เช่น 1.8500 (ว่าง = ปิด)"
+                style={{
+                  width: '100%',
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  border: '1px solid var(--border)',
+                  background: 'rgba(8,16,32,0.7)',
+                  color: '#eaf2ff',
+                  fontSize: '1rem',
+                }}
+              />
+              {stopBuyBelow.message && (
+                <p style={{ margin: '10px 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                  {stopBuyBelow.message}
+                </p>
+              )}
+            </div>
+            <div className="button-group">
+              <button
+                className="secondary ghost"
+                type="button"
+                onClick={() => setIsStopBuyBelowModalOpen(false)}
+                disabled={stopBuyBelow.loading}
+              >
+                Cancel
+              </button>
+              <button
+                className="secondary"
+                type="button"
+                onClick={() => saveStopBuyBelowPrice(null)}
+                disabled={stopBuyBelow.loading}
+                title="ปิดเขตหยุดซื้อ"
+              >
+                Clear
+              </button>
+              <button
+                className="primary"
+                type="button"
+                onClick={() => saveStopBuyBelowPrice(stopBuyBelowInput)}
+                disabled={stopBuyBelow.loading}
+              >
+                {stopBuyBelow.loading ? 'Saving...' : 'Save'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Logout Confirmation Dialog */}
       {isLogoutConfirmOpen && (
