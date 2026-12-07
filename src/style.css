@@ -604,6 +604,118 @@ button:not(:disabled):hover {
   z-index: 5;
 }
 
+.price-chart-canvas-wrap {
+  position: relative;
+  z-index: 5;
+}
+
+.price-chart-canvas-wrap.measure-active .price-chart-canvas {
+  cursor: crosshair;
+}
+
+.price-measure-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+  overflow: hidden;
+}
+
+.price-measure-line {
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+}
+
+.price-measure-line.up {
+  stroke: #5cf3c5;
+}
+
+.price-measure-line.down {
+  stroke: #ff7a99;
+}
+
+.price-measure-line.drawing {
+  opacity: 0.85;
+}
+
+.price-measure-dot {
+  fill: #74d1ff;
+  stroke: #0d1524;
+  stroke-width: 1;
+}
+
+.price-measure-dot.draggable {
+  fill: #4da6ff;
+  stroke: #eaf2ff;
+  stroke-width: 2;
+}
+
+.price-measure-dot.active {
+  fill: #74d1ff;
+  stroke: #ffffff;
+  stroke-width: 2.5;
+}
+
+.price-measure-guides {
+  pointer-events: none;
+}
+
+.price-measure-guide-h,
+.price-measure-guide-v {
+  stroke: rgba(148, 178, 220, 0.55);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+  fill: none;
+}
+
+.price-measure-guide-label {
+  fill: rgba(201, 220, 255, 0.9);
+  font-size: 10px;
+  font-family: Inter, system-ui, sans-serif;
+  paint-order: stroke;
+  stroke: rgba(8, 16, 32, 0.85);
+  stroke-width: 3px;
+}
+
+.price-measure-label-bg.up {
+  fill: rgba(12, 48, 40, 0.92);
+  stroke: #5cf3c5;
+}
+
+.price-measure-label-bg.down {
+  fill: rgba(56, 18, 28, 0.92);
+  stroke: #ff7a99;
+}
+
+.price-measure-label-text {
+  fill: #eaf2ff;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: Inter, system-ui, sans-serif;
+}
+
+.price-measure-label-sub {
+  fill: #99a8c7;
+  font-size: 10px;
+  font-family: Inter, system-ui, sans-serif;
+}
+
+.price-measure-hint {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 7;
+  pointer-events: none;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgba(8, 16, 32, 0.88);
+  border: 1px solid rgba(0, 209, 255, 0.35);
+  color: #99a8c7;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .tradingview-widget-copyright {
   text-align: right;
   font-size: 12px;
@@ -1589,6 +1701,17 @@ button:not(:disabled):hover {
   height: 18px;
   cursor: pointer;
   accent-color: #00d1ff;
+}
+
+/* Top Left Controls */
+.top-left-controls {
+  position: fixed;
+  bottom: 80px;
+  left: 5px;
+  z-index: 1001;
+  display: flex;
+  gap: 8px;
+  flex-direction: column;
 }
 
 /* Top Right Controls */

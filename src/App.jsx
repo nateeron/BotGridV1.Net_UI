@@ -424,7 +424,7 @@ function App() {
     field: 'dateBuy',
     direction: 'desc',
   })
-  const [buyPauseStatus, setBuyPauseStatus] = useState({ isPaused: false, loading: false, message: '' })
+  const [buyPauseStatus, setBuyPauseStatus] = useState({ isPaused: false, isLocked: false, loading: false, message: '' })
   const [tradingModeStatus, setTradingModeStatus] = useState({ loading: false, mode: null, message: '', error: null })
   const [mlData, setMlData] = useState({ ml: null, totalBalance: null, totalDebt: null, loading: false, error: null })
   const [settings, setSettings] = useState([])
@@ -467,12 +467,22 @@ function App() {
     return saved ? parseInt(saved, 10) : 420
   })
   const [isPriceChartFullscreen, setIsPriceChartFullscreen] = useState(false)
+  const [priceMeasureToolActive, setPriceMeasureToolActive] = useState(false)
+  const [priceMeasureOverlay, setPriceMeasureOverlay] = useState(null) // {x1,y1,x2,y2,percent,priceDiff,startPrice,endPrice,drawing}
   const priceChartContainerRef = useRef(null)
+  const priceChartWrapperRef = useRef(null)
   const priceChartResizerRef = useRef(null)
   const priceChartFullscreenRef = useRef(null)
   const isResizingRef = useRef(false)
   const priceChartInstanceRef = useRef(null)
   const priceSeriesRef = useRef(null)
+  const priceMeasureRef = useRef({
+    active: false,
+    start: null, // { x, y, time, price }
+    end: null,
+    locked: false, // true after second click (end confirmed)
+    dragging: null, // null | 'start' | 'end'
+  })
   const priceChartEngineRef = useRef({
     interval: priceChartInterval,
     ws: null,
@@ -1111,11 +1121,12 @@ function App() {
         method: 'POST',
         payload: {},
         onSuccess: (payload) => {
-          setBuyPauseStatus({
+          setBuyPauseStatus((prev) => ({
             isPaused: payload?.isPaused ?? false,
+            isLocked: payload?.isLocked ?? payload?.lock ?? prev.isLocked ?? false,
             loading: false,
             message: payload?.message ?? '',
-          })
+          }))
         },
         onError: (err) => {
           setBuyPauseStatus(prev => ({ ...prev, loading: false }))
@@ -1133,11 +1144,35 @@ function App() {
         method: 'POST',
         payload: { pause },
         onSuccess: (payload) => {
-          setBuyPauseStatus({
+          setBuyPauseStatus((prev) => ({
+            ...prev,
             isPaused: payload?.isPaused ?? pause,
             loading: false,
             message: payload?.message ?? '',
-          })
+          }))
+        },
+        onError: (err) => {
+          setBuyPauseStatus(prev => ({ ...prev, loading: false }))
+        },
+      })
+    } catch (err) {
+      setBuyPauseStatus(prev => ({ ...prev, loading: false }))
+    }
+  }
+
+  const setBuyPauseLock = async (lock) => {
+    setBuyPauseStatus(prev => ({ ...prev, loading: true }))
+    try {
+      await runRequest('buyPauseLock', 'BotWorker/SetBuyPauseLock', {
+        method: 'POST',
+        payload: { lock },
+        onSuccess: (payload) => {
+          setBuyPauseStatus((prev) => ({
+            ...prev,
+            isLocked: payload?.isLocked ?? payload?.lock ?? lock,
+            loading: false,
+            message: payload?.message ?? prev.message,
+          }))
         },
         onError: (err) => {
           setBuyPauseStatus(prev => ({ ...prev, loading: false }))
@@ -4162,17 +4197,397 @@ function App() {
     setIsPriceChartFullscreen(false)
   }, [])
 
-  // Handle ESC key to exit fullscreen
+  const deactivatePriceMeasureTool = useCallback(() => {
+    priceMeasureRef.current = { active: false, start: null, end: null, locked: false, dragging: null }
+    setPriceMeasureToolActive(false)
+    setPriceMeasureOverlay(null)
+  }, [])
+
+  const togglePriceMeasureTool = useCallback(() => {
+    setPriceMeasureToolActive((prev) => {
+      const next = !prev
+      priceMeasureRef.current = { active: next, start: null, end: null, locked: false, dragging: null }
+      setPriceMeasureOverlay(null)
+      return next
+    })
+  }, [])
+
+  const measureTimeToMs = useCallback((t) => {
+    if (t && typeof t === 'object' && t.year != null && t.month != null && t.day != null) {
+      return Date.UTC(t.year, t.month - 1, t.day)
+    }
+    const n = Number(t)
+    if (!Number.isFinite(n)) return null
+    return n > 1e12 ? n : n * 1000
+  }, [])
+
+  const measureIntervalMs = useCallback((interval) => {
+    const v = (interval || '').toLowerCase()
+    switch (v) {
+      case '1m':
+        return 60_000
+      case '3m':
+        return 180_000
+      case '5m':
+        return 300_000
+      case '15m':
+        return 900_000
+      case '1h':
+        return 3_600_000
+      case '4h':
+        return 14_400_000
+      case '1d':
+        return 86_400_000
+      default:
+        return 0
+    }
+  }, [])
+
+  const buildPriceMeasureOverlay = useCallback(
+    (start, end, { locked = false, preferPixels = true, dragging = null } = {}) => {
+      const chart = priceChartInstanceRef.current
+      const series = priceSeriesRef.current
+      if (!chart || !series || !start || !end) return null
+      if (!Number.isFinite(start.price) || !Number.isFinite(end.price) || start.price === 0) return null
+
+      // Prefer exact click pixels (stable). Fall back to price/time mapping after zoom/pan.
+      let x1 = preferPixels && Number.isFinite(start.x) ? start.x : null
+      let y1 = preferPixels && Number.isFinite(start.y) ? start.y : null
+      let x2 = preferPixels && Number.isFinite(end.x) ? end.x : null
+      let y2 = preferPixels && Number.isFinite(end.y) ? end.y : null
+
+      if (x1 == null || y1 == null || x2 == null || y2 == null) {
+        const mappedY1 = series.priceToCoordinate(start.price)
+        const mappedY2 = series.priceToCoordinate(end.price)
+        const mappedX1 = start.time != null ? chart.timeScale().timeToCoordinate(start.time) : null
+        const mappedX2 = end.time != null ? chart.timeScale().timeToCoordinate(end.time) : null
+        x1 = x1 ?? mappedX1
+        y1 = y1 ?? mappedY1
+        x2 = x2 ?? mappedX2
+        y2 = y2 ?? mappedY2
+      }
+
+      if (x1 == null || y1 == null || x2 == null || y2 == null) return null
+
+      const percent = ((end.price - start.price) / start.price) * 100
+      const priceDiff = end.price - start.price
+
+      const startMs = measureTimeToMs(start.time)
+      const endMs = measureTimeToMs(end.time)
+      const deltaMs = startMs != null && endMs != null ? Math.abs(endMs - startMs) : null
+
+      const intervalMs = measureIntervalMs(priceChartInterval)
+      const barsCount =
+        deltaMs != null && intervalMs > 0 ? Math.max(0, Math.round(deltaMs / intervalMs)) : null
+
+      let durationText = 'N/A'
+      if (deltaMs != null) {
+        const totalMinutes = Math.floor(deltaMs / 60000)
+        const days = Math.floor(totalMinutes / (24 * 60))
+        const hours = Math.floor((totalMinutes % (24 * 60)) / 60)
+        const minutes = totalMinutes % 60
+        durationText = `${days} วัน ${hours} ชั่วโมง ${minutes} นาที`
+      }
+
+      const precision = getPriceScalePrecision(resolvedChartSymbol)
+      const container = priceChartContainerRef.current
+      const chartWidth = container?.clientWidth || Math.max(x1, x2) + 40
+      const chartHeight = container?.clientHeight || Math.max(y1, y2) + 40
+
+      return {
+        x1,
+        y1,
+        x2,
+        y2,
+        chartWidth,
+        chartHeight,
+        percent,
+        priceDiff,
+        startPrice: start.price,
+        endPrice: end.price,
+        fromPriceText: start.price.toFixed(precision),
+        toPriceText: end.price.toFixed(precision),
+        barsCount,
+        durationText,
+        locked: !!locked,
+        showCard: !!locked,
+        dragging: dragging || null,
+        showGuides: !!dragging,
+      }
+    },
+    [priceChartInterval, resolvedChartSymbol, getPriceScalePrecision, measureTimeToMs, measureIntervalMs]
+  )
+
+  const refreshPriceMeasureOverlay = useCallback(() => {
+    const m = priceMeasureRef.current
+    if (!m.active || !m.start || !m.end) {
+      setPriceMeasureOverlay(null)
+      return
+    }
+    // After zoom/pan, remap from price/time (pixels are stale)
+    const overlay = buildPriceMeasureOverlay(m.start, m.end, {
+      locked: m.locked,
+      preferPixels: false,
+    })
+    if (overlay) setPriceMeasureOverlay(overlay)
+  }, [buildPriceMeasureOverlay])
+
+  // Percentage measure tool: click start → move preview → click end (lock)
+  // After lock: drag either endpoint to move it. Click empty area to start new measure.
+  useEffect(() => {
+    priceMeasureRef.current.active = priceMeasureToolActive
+    if (!priceMeasureToolActive) return
+
+    const POINT_HIT_PX = 16
+    let cleaned = false
+    let wrapper = null
+    let unsubRange = null
+    let retryId = null
+
+    const resolveFromClient = (clientX, clientY, { clamp = false } = {}) => {
+      const container = priceChartContainerRef.current
+      const c = priceChartInstanceRef.current
+      const s = priceSeriesRef.current
+      if (!container || !c || !s) return null
+
+      const rect = container.getBoundingClientRect()
+      let x = clientX - rect.left
+      let y = clientY - rect.top
+      if (clamp) {
+        x = Math.max(0, Math.min(rect.width, x))
+        y = Math.max(0, Math.min(rect.height, y))
+      } else if (x < 0 || y < 0 || x > rect.width || y > rect.height) {
+        return null
+      }
+
+      const price = Number(s.coordinateToPrice(y))
+      if (!Number.isFinite(price)) return null
+
+      let time = null
+      try {
+        time = c.timeScale().coordinateToTime(x)
+      } catch {
+        time = null
+      }
+
+      return { x, y, price, time }
+    }
+
+    const isNearPoint = (pt, x, y) => {
+      if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return false
+      return Math.hypot(pt.x - x, pt.y - y) <= POINT_HIT_PX
+    }
+
+    const publishOverlay = (start, end, locked, dragging = null) => {
+      const overlay = buildPriceMeasureOverlay(start, end, {
+        locked,
+        preferPixels: true,
+        dragging,
+      })
+      if (overlay) setPriceMeasureOverlay(overlay)
+    }
+
+    const onPointerMove = (e) => {
+      const m = priceMeasureRef.current
+      if (!m.active) return
+
+      // Dragging an endpoint after lock
+      if (m.dragging && m.start && m.end) {
+        const point = resolveFromClient(e.clientX, e.clientY, { clamp: true })
+        if (!point) return
+        if (m.dragging === 'start') {
+          priceMeasureRef.current.start = point
+          publishOverlay(point, m.end, true, 'start')
+        } else if (m.dragging === 'end') {
+          priceMeasureRef.current.end = point
+          publishOverlay(m.start, point, true, 'end')
+        }
+        return
+      }
+
+      // Preview end while placing (not locked yet)
+      if (!m.start || m.locked) return
+      const point = resolveFromClient(e.clientX, e.clientY)
+      if (!point) return
+      priceMeasureRef.current.end = point
+      publishOverlay(m.start, point, false, null)
+    }
+
+    const onPointerUp = () => {
+      const m = priceMeasureRef.current
+      if (m.dragging) {
+        priceMeasureRef.current.dragging = null
+        if (wrapper) wrapper.style.cursor = ''
+        if (m.start && m.end) {
+          publishOverlay(m.start, m.end, true, null)
+        }
+      }
+    }
+
+    const onPointerDown = (e) => {
+      if (e.button !== 0) return
+      const m = priceMeasureRef.current
+      if (!m.active) return
+      const point = resolveFromClient(e.clientX, e.clientY)
+      if (!point) return
+
+      // Locked measure: drag endpoints, or click empty to start new
+      if (m.locked && m.start && m.end) {
+        if (isNearPoint(m.start, point.x, point.y)) {
+          priceMeasureRef.current.dragging = 'start'
+          if (wrapper) wrapper.style.cursor = 'grabbing'
+          publishOverlay(m.start, m.end, true, 'start')
+          e.preventDefault()
+          e.stopPropagation()
+          return
+        }
+        if (isNearPoint(m.end, point.x, point.y)) {
+          priceMeasureRef.current.dragging = 'end'
+          if (wrapper) wrapper.style.cursor = 'grabbing'
+          publishOverlay(m.start, m.end, true, 'end')
+          e.preventDefault()
+          e.stopPropagation()
+          return
+        }
+
+        // Empty area → new measure
+        priceMeasureRef.current = {
+          active: true,
+          start: point,
+          end: null,
+          locked: false,
+          dragging: null,
+        }
+        publishOverlay(point, point, false)
+        return
+      }
+
+      // No start yet → set start
+      if (!m.start) {
+        priceMeasureRef.current = {
+          active: true,
+          start: point,
+          end: null,
+          locked: false,
+          dragging: null,
+        }
+        publishOverlay(point, point, false)
+        return
+      }
+
+      // Confirm end and LOCK
+      priceMeasureRef.current = {
+        active: true,
+        start: m.start,
+        end: point,
+        locked: true,
+        dragging: null,
+      }
+      publishOverlay(m.start, point, true)
+    }
+
+    const onRangeChange = () => {
+      const m = priceMeasureRef.current
+      if (!m.active || !m.start) return
+      const s = priceSeriesRef.current
+      const c = priceChartInstanceRef.current
+      if (s && c) {
+        const y1 = s.priceToCoordinate(m.start.price)
+        const x1 = m.start.time != null ? c.timeScale().timeToCoordinate(m.start.time) : m.start.x
+        if (y1 != null) m.start = { ...m.start, x: x1 ?? m.start.x, y: y1 }
+        if (m.end?.price != null) {
+          const y2 = s.priceToCoordinate(m.end.price)
+          const x2 = m.end.time != null ? c.timeScale().timeToCoordinate(m.end.time) : m.end.x
+          if (y2 != null) m.end = { ...m.end, x: x2 ?? m.end.x, y: y2 }
+        }
+      }
+      refreshPriceMeasureOverlay()
+    }
+
+    const detach = () => {
+      if (wrapper) {
+        wrapper.removeEventListener('pointerdown', onPointerDown)
+        wrapper.removeEventListener('pointermove', onPointerMove)
+        wrapper.removeEventListener('pointerup', onPointerUp)
+        wrapper.removeEventListener('pointerleave', onPointerUp)
+        wrapper.style.cursor = ''
+      }
+      try {
+        unsubRange?.()
+      } catch {
+        // ignore
+      }
+      wrapper = null
+      unsubRange = null
+    }
+
+    const attach = () => {
+      if (cleaned) return false
+      const w = priceChartWrapperRef.current
+      const chart = priceChartInstanceRef.current
+      const series = priceSeriesRef.current
+      if (!w || !chart || !series) return false
+
+      detach()
+      wrapper = w
+
+      try {
+        chart.applyOptions({ crosshair: { mode: 0 } })
+      } catch {
+        // ignore
+      }
+
+      wrapper.addEventListener('pointerdown', onPointerDown)
+      wrapper.addEventListener('pointermove', onPointerMove)
+      wrapper.addEventListener('pointerup', onPointerUp)
+      wrapper.addEventListener('pointerleave', onPointerUp)
+      try {
+        chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange)
+        unsubRange = () => chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeChange)
+      } catch {
+        unsubRange = null
+      }
+      return true
+    }
+
+    if (!attach()) {
+      retryId = setInterval(() => {
+        if (attach() && retryId) {
+          clearInterval(retryId)
+          retryId = null
+        }
+      }, 150)
+    }
+
+    return () => {
+      cleaned = true
+      if (retryId) clearInterval(retryId)
+      detach()
+    }
+  }, [
+    priceMeasureToolActive,
+    buildPriceMeasureOverlay,
+    refreshPriceMeasureOverlay,
+    viewMode,
+    activeTab,
+    resolvedChartSymbol,
+  ])
+
+  // Handle ESC: clear measure tool first, then exit fullscreen
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && isPriceChartFullscreen) {
+      if (e.key !== 'Escape') return
+      if (priceMeasureToolActive || priceMeasureRef.current.start) {
+        deactivatePriceMeasureTool()
+        return
+      }
+      if (isPriceChartFullscreen) {
         handlePriceChartExitFullscreen()
       }
     }
 
+    document.addEventListener('keydown', handleKeyDown)
     if (isPriceChartFullscreen) {
-      document.addEventListener('keydown', handleKeyDown)
-      // Prevent body scroll when in fullscreen
       document.body.style.overflow = 'hidden'
     } else {
       document.body.style.overflow = ''
@@ -4182,7 +4597,7 @@ function App() {
       document.removeEventListener('keydown', handleKeyDown)
       document.body.style.overflow = ''
     }
-  }, [isPriceChartFullscreen, handlePriceChartExitFullscreen])
+  }, [isPriceChartFullscreen, handlePriceChartExitFullscreen, priceMeasureToolActive, deactivatePriceMeasureTool])
 
   const renderPriceChart = () => {
     const lastDataPoint = priceChartData.length > 0 ? priceChartData[priceChartData.length - 1] : null
@@ -4418,6 +4833,14 @@ function App() {
               </button>
               <div style={{ display: 'flex', gap: '4px', alignItems: 'center', borderLeft: '1px solid var(--border)', paddingLeft: '8px', marginLeft: '8px' }}>
                 <button
+                  className={`secondary small ${priceMeasureToolActive ? '' : 'ghost'}`}
+                  onClick={togglePriceMeasureTool}
+                  title="Measure % — คลิกจุดเริ่ม แล้วคลิกจุดจบ (Esc ยกเลิก)"
+                  style={{ fontSize: '12px', padding: '4px 8px', fontWeight: 700 }}
+                >
+                  %
+                </button>
+                <button
                   className="secondary small"
                   onClick={handlePriceScaleZoomOut}
                   title="Zoom Out Scale (ปรับ scale ลง)"
@@ -4460,14 +4883,127 @@ function App() {
             </div>
           )}
           <div
-            ref={priceChartContainerRef}
-            className="price-chart-canvas"
+            ref={priceChartWrapperRef}
+            className={`price-chart-canvas-wrap ${priceMeasureToolActive ? 'measure-active' : ''}`}
             style={{
               width: '99%',
               height: `${chartHeight}px`,
               position: 'relative',
             }}
-          />
+          >
+            <div
+              ref={priceChartContainerRef}
+              className="price-chart-canvas"
+              style={{
+                width: '100%',
+                height: '100%',
+                position: 'relative',
+              }}
+            />
+            {priceMeasureToolActive && !priceMeasureOverlay && (
+              <div className="price-measure-hint">คลิกจุดเริ่ม → เลื่อน → คลิกจุดจบ | ลากจุดเพื่อย้าย | Esc ยกเลิก</div>
+            )}
+            {priceMeasureOverlay && (
+              <svg className="price-measure-overlay" width="100%" height="100%">
+                {priceMeasureOverlay.showGuides && (
+                  <g className="price-measure-guides">
+                    {/* Horizontal level guides */}
+                    <line
+                      x1={0}
+                      y1={priceMeasureOverlay.y1}
+                      x2={priceMeasureOverlay.chartWidth}
+                      y2={priceMeasureOverlay.y1}
+                      className="price-measure-guide-h"
+                    />
+                    <line
+                      x1={0}
+                      y1={priceMeasureOverlay.y2}
+                      x2={priceMeasureOverlay.chartWidth}
+                      y2={priceMeasureOverlay.y2}
+                      className="price-measure-guide-h"
+                    />
+                    {/* Vertical level guides */}
+                    <line
+                      x1={priceMeasureOverlay.x1}
+                      y1={0}
+                      x2={priceMeasureOverlay.x1}
+                      y2={priceMeasureOverlay.chartHeight}
+                      className="price-measure-guide-v"
+                    />
+                    <line
+                      x1={priceMeasureOverlay.x2}
+                      y1={0}
+                      x2={priceMeasureOverlay.x2}
+                      y2={priceMeasureOverlay.chartHeight}
+                      className="price-measure-guide-v"
+                    />
+                    {/* Price labels on the right */}
+                    <text
+                      x={priceMeasureOverlay.chartWidth - 8}
+                      y={priceMeasureOverlay.y1 - 4}
+                      textAnchor="end"
+                      className="price-measure-guide-label"
+                    >
+                      {priceMeasureOverlay.fromPriceText}
+                    </text>
+                    <text
+                      x={priceMeasureOverlay.chartWidth - 8}
+                      y={priceMeasureOverlay.y2 - 4}
+                      textAnchor="end"
+                      className="price-measure-guide-label"
+                    >
+                      {priceMeasureOverlay.toPriceText}
+                    </text>
+                  </g>
+                )}
+                <line
+                  x1={priceMeasureOverlay.x1}
+                  y1={priceMeasureOverlay.y1}
+                  x2={priceMeasureOverlay.x2}
+                  y2={priceMeasureOverlay.y2}
+                  className={`price-measure-line ${priceMeasureOverlay.percent >= 0 ? 'up' : 'down'} ${priceMeasureOverlay.locked ? '' : 'drawing'}`}
+                />
+                <circle
+                  cx={priceMeasureOverlay.x1}
+                  cy={priceMeasureOverlay.y1}
+                  r={priceMeasureOverlay.locked ? 7 : 4}
+                  className={`price-measure-dot ${priceMeasureOverlay.locked ? 'draggable' : ''} ${priceMeasureOverlay.dragging === 'start' ? 'active' : ''}`}
+                />
+                <circle
+                  cx={priceMeasureOverlay.x2}
+                  cy={priceMeasureOverlay.y2}
+                  r={priceMeasureOverlay.locked ? 7 : 4}
+                  className={`price-measure-dot ${priceMeasureOverlay.locked ? 'draggable' : ''} ${priceMeasureOverlay.dragging === 'end' ? 'active' : ''}`}
+                />
+                {priceMeasureOverlay.showCard && (
+                  <g
+                    transform={`translate(${(priceMeasureOverlay.x1 + priceMeasureOverlay.x2) / 2}, ${(priceMeasureOverlay.y1 + priceMeasureOverlay.y2) / 2})`}
+                  >
+                    <rect
+                      x="-105"
+                      y="-32"
+                      width="210"
+                      height="64"
+                      rx="7"
+                      className={`price-measure-label-bg ${priceMeasureOverlay.percent >= 0 ? 'up' : 'down'}`}
+                    />
+                    <text textAnchor="middle" y="-16" className="price-measure-label-text">
+                      {priceMeasureOverlay.percent >= 0 ? '+' : ''}
+                      {priceMeasureOverlay.percent.toFixed(3)}%
+                    </text>
+                    <text textAnchor="middle" y="2" className="price-measure-label-sub">
+                      {priceMeasureOverlay.barsCount != null ? `Bars: ${priceMeasureOverlay.barsCount}` : 'Bars: N/A'}
+                      {' | '}
+                      {priceMeasureOverlay.durationText}
+                    </text>
+                    <text textAnchor="middle" y="22" className="price-measure-label-sub" style={{ fontSize: '10px' }}>
+                      {priceMeasureOverlay.fromPriceText} → {priceMeasureOverlay.toPriceText}
+                    </text>
+                  </g>
+                )}
+              </svg>
+            )}
+          </div>
           {!isPriceChartFullscreen && (
             <div
               ref={priceChartResizerRef}
@@ -6882,6 +7418,19 @@ function App() {
               >
                 {buyPauseStatus.loading ? '...' : buyPauseStatus.isPaused ? 'Resume' : 'Pause'}
               </button>
+              <button
+                className={buyPauseStatus.isLocked ? 'primary small' : 'secondary small'}
+                onClick={() => setBuyPauseLock(!buyPauseStatus.isLocked)}
+                disabled={buyPauseStatus.loading}
+                style={{ fontSize: '0.75rem', padding: '4px 8px', minWidth: '36px' }}
+                title={
+                  buyPauseStatus.isLocked
+                    ? 'Pause locked: ขายแล้ว pause ยังคงอยู่ — กดเพื่อปลดล็อก'
+                    : 'Pause unlocked: ขายแล้วปลด pause ได้ — กดเพื่อล็อก'
+                }
+              >
+                {buyPauseStatus.loading ? '...' : buyPauseStatus.isLocked ? '🔒' : '🔓'}
+              </button>
             </div>
 
             {/* Trading Mode Status and Switch */}
@@ -6983,6 +7532,18 @@ function App() {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Top Left Controls */}
+      <div className="top-left-controls">
+        <button
+          className="top-control-btn"
+          onClick={() => window.open('https://crossmaginmonitor.cayoshibot.com/', '_blank', 'noopener,noreferrer')}
+          title="Cross Margin Monitor"
+          style={{ fontSize: '13px' }}
+        >
+          CM
+        </button>
       </div>
 
       {/* Top Right Controls */}
