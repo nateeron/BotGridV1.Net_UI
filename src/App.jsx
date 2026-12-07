@@ -1114,6 +1114,36 @@ function App() {
     }
   }
 
+  const parseBuyPauseLock = (payload) => {
+    const data = payload?.data ?? payload
+    if (typeof data?.isLocked === 'boolean') return data.isLocked
+    if (typeof data?.IsLocked === 'boolean') return data.IsLocked
+    if (typeof data?.lock === 'boolean') return data.lock
+    if (typeof data?.Lock === 'boolean') return data.Lock
+    if (typeof data?.isPauseLocked === 'boolean') return data.isPauseLocked
+    if (typeof data?.IsPauseLocked === 'boolean') return data.IsPauseLocked
+    return null
+  }
+
+  const fetchBuyPauseLock = async () => {
+    try {
+      await runRequest('buyPauseLockStatus', 'BotWorker/GetBuyPauseLock', {
+        method: 'POST',
+        payload: {},
+        onSuccess: (payload) => {
+          const locked = parseBuyPauseLock(payload)
+          if (locked === null) return
+          setBuyPauseStatus((prev) => ({
+            ...prev,
+            isLocked: locked,
+          }))
+        },
+      })
+    } catch (err) {
+      // Keep previous lock state if status fetch fails
+    }
+  }
+
   const fetchBuyPauseStatus = async () => {
     setBuyPauseStatus(prev => ({ ...prev, loading: true }))
     try {
@@ -1121,17 +1151,21 @@ function App() {
         method: 'POST',
         payload: {},
         onSuccess: (payload) => {
+          const data = payload?.data ?? payload
+          const lockedFromStatus = parseBuyPauseLock(data)
           setBuyPauseStatus((prev) => ({
-            isPaused: payload?.isPaused ?? false,
-            isLocked: payload?.isLocked ?? payload?.lock ?? prev.isLocked ?? false,
+            isPaused: data?.isPaused ?? data?.IsPaused ?? false,
+            isLocked: lockedFromStatus !== null ? lockedFromStatus : prev.isLocked,
             loading: false,
-            message: payload?.message ?? '',
+            message: data?.message ?? data?.Message ?? '',
           }))
         },
         onError: (err) => {
           setBuyPauseStatus(prev => ({ ...prev, loading: false }))
         },
       })
+      // Always sync lock button from dedicated status API on reload/fetch
+      await fetchBuyPauseLock()
     } catch (err) {
       setBuyPauseStatus(prev => ({ ...prev, loading: false }))
     }
@@ -1167,9 +1201,10 @@ function App() {
         method: 'POST',
         payload: { lock },
         onSuccess: (payload) => {
+          const locked = parseBuyPauseLock(payload)
           setBuyPauseStatus((prev) => ({
             ...prev,
-            isLocked: payload?.isLocked ?? payload?.lock ?? lock,
+            isLocked: locked !== null ? locked : lock,
             loading: false,
             message: payload?.message ?? prev.message,
           }))
